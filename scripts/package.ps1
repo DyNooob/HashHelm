@@ -1,4 +1,4 @@
-param([switch]$Lite, [switch]$SkipBuild)
+param([switch]$Lite, [switch]$SkipBuild, [string]$OutputRoot)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $packageBuild = if ($env:HASHHELM_BUILD_NUMBER) { [int]$env:HASHHELM_BUILD_NUMBER } else { 1 }
@@ -9,17 +9,21 @@ if (!$SkipBuild) {
 python scripts/rust-notices.py
 if ($LASTEXITCODE -ne 0) { throw 'Rust notice collection failed' }
 $releaseVersion = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-$nativeInfo = & '.\target\release\hashhelm.exe' --hashhelm-platform-info | ConvertFrom-Json
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path (Get-Location) 'target' }
+$guiBinary = Join-Path $targetRoot 'release\hashhelm.exe'
+$artifactRoot = if ($OutputRoot) { [System.IO.Path]::GetFullPath($OutputRoot) } else { Join-Path (Get-Location) 'dist' }
+New-Item -ItemType Directory -Path $artifactRoot -Force | Out-Null
+$nativeInfo = & $guiBinary --hashhelm-platform-info | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $nativeInfo.version -ne $releaseVersion -or $nativeInfo.build -ne $packageBuild -or $nativeInfo.platform -ne 'windows' -or $nativeInfo.arch -ne 'x86_64') { throw 'Prebuilt GUI metadata does not match this package' }
 $buildId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
-$buildRoot = Join-Path (Get-Location) ('dist\packages\' + $buildId)
+$buildRoot = Join-Path $artifactRoot ('packages\' + $buildId)
 $destination = Join-Path $buildRoot ('HashHelm-' + $releaseVersion)
 $flavor = if ($Lite) { 'lite' } else { 'offline' }
-$releaseArchive = 'dist\HashHelm-' + $releaseVersion + '-build' + $packageBuild + '-windows-x64-' + $flavor + '.7z'
+$releaseArchive = Join-Path $artifactRoot ('HashHelm-' + $releaseVersion + '-build' + $packageBuild + '-windows-x64-' + $flavor + '.7z')
 # Assemble each release from an empty folder; keep existing portable data intact.
 $pendingArchive = Join-Path $buildRoot 'release.7z'
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
-Copy-Item -LiteralPath 'target\release\hashhelm.exe' -Destination (Join-Path $destination 'HashHelm.exe') -Force
+Copy-Item -LiteralPath $guiBinary -Destination (Join-Path $destination 'HashHelm.exe') -Force
 if (!(Test-Path -LiteralPath (Join-Path $destination 'hashcat'))) {
     tar -xf downloads\hashcat-8.0.0.7z -C $destination
     if ($LASTEXITCODE -ne 0) { throw 'Hashcat extraction failed' }
@@ -68,7 +72,7 @@ $report['sha256']=(Get-FileHash -LiteralPath $releaseArchive -Algorithm SHA256).
 $report['officialArchiveBytes']=$originalArchive
 $report['archiveOverheadBytes']=$archive-$originalArchive
 $report['archivePath']=$releaseArchive
-$report | ConvertTo-Json | Set-Content -LiteralPath 'dist\size-report.json' -Encoding utf8
-$report | ConvertTo-Json | Set-Content -LiteralPath ('dist\size-report-'+$flavor+'.json') -Encoding utf8
+$report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $artifactRoot 'size-report.json') -Encoding utf8
+$report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $artifactRoot ('size-report-'+$flavor+'.json')) -Encoding utf8
 $report | ConvertTo-Json
 Get-Item -LiteralPath $releaseArchive | Select-Object Name,Length

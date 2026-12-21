@@ -6,7 +6,7 @@ for(const platform of ['macos','linux']){
  const w=new Window({url:'https://hashhelm.test'}),messages=[];
  w.ipc={postMessage:s=>messages.push(JSON.parse(s))};w.HTMLElement.prototype.scrollIntoView=function(){};w.scrollTo=()=>{};w.confirm=()=>true;w.TextDecoder=TextDecoder;
  w.document.write(fs.readFileSync('ui/index.html','utf8').replace(/<script>[\s\S]*?<\/script>/,''));
- for(const file of ['core','i18n','workbench','updates','tools','app'])w.eval(fs.readFileSync('ui/'+file+'.js','utf8'));
+ for(const file of ['core','i18n','workbench','updates','tools','hashes','app'])w.eval(fs.readFileSync('ui/'+file+'.js','utf8'));
  const $=id=>w.document.getElementById(id),last=op=>messages.filter(m=>m.op===op).at(-1);
  const resources=platform==='macos'?'/Applications/HashHelm.app/Contents/Resources':'/opt/HashHelm';
  const data=platform==='macos'?'/Users/Jenny/Library/Application Support/DigiForensics/HashHelm':'/home/jenny/.local/share/digiforensics/hashhelm';

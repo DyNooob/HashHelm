@@ -74,12 +74,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/container-tests.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package lite build
+        shell: pwsh
+        run: |
+          powershell -NoProfile -File scripts/package.ps1 -Lite -SkipBuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v6
         with:
           name: HashHelm-windows-x64-offline
           path: |
             dist/*-offline.7z
+            dist/*-lite.7z
             dist/size-report-offline.json
+            dist/size-report-lite.json
             tests/artifacts/native-startup.json
             tests/artifacts/startup-regression/results.json
           if-no-files-found: error

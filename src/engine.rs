@@ -308,6 +308,25 @@ pub fn results_with_cancel(
     potfile: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<Value>, String> {
+    results_with_options(
+        exe,
+        target,
+        mode,
+        potfile,
+        &crate::hashes::FormatOptions::default(),
+        cancel,
+    )
+}
+
+pub fn results_with_options(
+    exe: &Path,
+    target: &Path,
+    mode: u32,
+    potfile: &Path,
+    options: &crate::hashes::FormatOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<Value>, String> {
+    let format_args = options.args(Some(mode))?;
     if cancel.load(Ordering::SeqCst) {
         return Err("结果读取已取消".into());
     }
@@ -337,6 +356,7 @@ pub fn results_with_cancel(
         .arg(potfile)
         .arg("--cache-path")
         .arg(&cache)
+        .args(format_args)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -353,8 +373,40 @@ pub fn results_with_cancel(
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|line| serde_json::from_str::<Value>(line).map_err(|e| format!("结果格式无效：{e}")))
+        .map(|line| {
+            let mut entry =
+                serde_json::from_str::<Value>(line).map_err(|e| format!("结果格式无效：{e}"))?;
+            normalize_potfile_result(&mut entry);
+            Ok(entry)
+        })
         .collect()
+}
+
+// Hashcat 8 --show emits the potfile's $HEX[...] representation inside JSON hex.
+// Decode that transport layer once, preserving arbitrary password bytes and the
+// original representation for inspection. Never recursively decode literal text.
+fn normalize_potfile_result(entry: &mut Value) {
+    let Some(raw) = entry["password_hex"].as_str() else {
+        return;
+    };
+    if raw.len() % 2 != 0 || raw.len() > 65536 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let bytes: Vec<u8> = (0..raw.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
+        .collect();
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    if let Some(hex) = text.strip_prefix("$HEX[").and_then(|s| s.strip_suffix(']'))
+        && hex.len() % 2 == 0
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let decoded = hex.to_ascii_lowercase();
+        entry["password_potfile_hex"] = Value::String(raw.to_owned());
+        entry["password_hex"] = Value::String(decoded);
+    }
 }
 
 // Drain both pipes while polling so neither a full pipe nor a stuck query can
@@ -735,6 +787,20 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn potfile_autohex_is_decoded_once_and_binary_stays_exact() {
+        let mut entry = json!({"password_hex":"244845585b3030666633615d"});
+        normalize_potfile_result(&mut entry);
+        assert_eq!(entry["password_hex"], "00ff3a");
+        // Actual password is the literal $HEX[ab], encoded by Hashcat on disk.
+        let mut nested = json!({"password_hex":"244845585b323434383435353835623631363235645d"});
+        normalize_potfile_result(&mut nested);
+        assert_eq!(nested["password_hex"], "244845585b61625d");
+        let mut binary = json!({"password_hex":"ff00"});
+        normalize_potfile_result(&mut binary);
+        assert_eq!(binary["password_hex"], "ff00");
     }
 
     #[test]

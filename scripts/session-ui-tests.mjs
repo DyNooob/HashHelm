@@ -3,7 +3,7 @@ import fs from 'node:fs';import assert from 'node:assert/strict';
 const w=new Window({url:'https://hashhelm.test'}),messages=[];
 w.ipc={postMessage:s=>messages.push(JSON.parse(s))};w.HTMLElement.prototype.scrollIntoView=function(){};w.scrollTo=()=>{};w.confirm=()=>true;w.TextDecoder=TextDecoder;
 w.document.write(fs.readFileSync('ui/index.html','utf8').replace(/<script>[\s\S]*?<\/script>/,''));
-for(const file of ['core','i18n','workbench','updates','tools','app'])w.eval(fs.readFileSync('ui/'+file+'.js','utf8'));
+for(const file of ['core','i18n','workbench','updates','tools','hashes','app'])w.eval(fs.readFileSync('ui/'+file+'.js','utf8'));
 const $=id=>w.document.getElementById(id),last=op=>messages.filter(m=>m.op===op).at(-1),click=id=>$(id).click();
 const config={engine:'D:/app/hashcat/hashcat.exe',target:'D:/app/workspace/public.hash',hashMode:'0',attack:'3',session:'public-1',mask:'?d?d?d?d',runtime:'60',devices:'1'};
 const stages=['exhausted','limited','pending'].map((state,i)=>{const c={...config,session:'public-'+(i+1)};return {label:'Public fixture '+(i+1),config:c,args:Array.from(w.HC.argv(c,'D:/app/workspace')),state};});

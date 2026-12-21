@@ -8,6 +8,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 mod archives;
+use crate::apple;
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -57,6 +58,7 @@ pub struct Extracted {
     pub note: String,
     pub members: Vec<Member>,
     pub selected: Option<usize>,
+    pub apple: Option<String>,
 }
 fn extracted(hash: String, mode: u32, format: impl Into<String>) -> Extracted {
     Extracted {
@@ -66,6 +68,7 @@ fn extracted(hash: String, mode: u32, format: impl Into<String>) -> Extracted {
         note: "已提取密码验证信息，原文件未修改。找到密码后请用原软件打开验证。".into(),
         members: vec![],
         selected: None,
+        apple: None,
     }
 }
 pub fn extract(path: &Path, member: Option<usize>) -> Result<Extracted> {
@@ -74,15 +77,70 @@ pub fn extract(path: &Path, member: Option<usize>) -> Result<Extracted> {
     if len < 8 {
         return Err("文件太短，无法识别".into());
     }
-    let sig = read_at(&mut f, 0, 8)?;
+    let prefix = read_at(&mut f, 0, len.min(64) as usize)?;
+    let sig = &prefix[..8];
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if prefix.starts_with(b"\0\x01\0\0Standard Jet DB") {
+        let message = match prefix.get(0x14) {
+            Some(0) => "检测到 Access MDB（Jet 3）；请在兼容的 Access 版本中使用已知密码打开。",
+            Some(1) => "检测到 Access MDB（Jet 4）；请在兼容的 Access 版本中使用已知密码打开。",
+            Some(_) => "检测到 Access MDB；请在兼容的 Access 版本中使用已知密码打开。",
+            None => "Access 数据库文件头不完整。",
+        };
+        return Err(message.into());
+    }
+    if prefix.starts_with(b"\0\x01\0\0Standard ACE DB") {
+        return Err("检测到 Access ACCDB；请在兼容的 Access 版本中使用已知密码打开。".into());
+    }
     if sig.starts_with(b"PK\x03\x04") || sig.starts_with(b"PK\x05\x06") {
-        return zip(&mut f, member);
+        let iwork_extension = ["pages", "numbers", "key"].contains(&ext.as_str());
+        if iwork_extension {
+            let bytes = read_apple(&mut f, len)?;
+            return match apple::iwork_from_zip(&bytes) {
+                Ok(i) => Ok(apple_result(i.hash(), 23300, "Apple iWork", "iwork")),
+                Err(error) => zip(&mut f, member).map_err(|_| error),
+            };
+        }
+        return zip(&mut f, member).or_else(|error| {
+            if len <= apple::FILE_LIMIT
+                && let Ok(buf) = read_apple(&mut f, len)
+                && let Ok(i) = apple::iwork_from_zip(&buf)
+            {
+                return Ok(apple_result(i.hash(), 23300, "Apple iWork", "iwork"));
+            }
+            Err(error)
+        });
+    }
+    let xml = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
+    let xml = xml.trim_ascii_start();
+    if sig.starts_with(b"bplist") || xml.starts_with(b"<?xml") || xml.starts_with(b"<plist") {
+        let buf = read_apple(&mut f, len)?;
+        match apple::itunes_manifest(&buf) {
+            Ok(i) => {
+                return Ok(apple_result(
+                    i.hash(),
+                    i.mode(),
+                    "iTunes / iOS 备份",
+                    "itunes",
+                ));
+            }
+            Err(error) if ext == "plist" || sig.starts_with(b"bplist") => return Err(error),
+            Err(_) => {}
+        }
+    }
+    if sig.starts_with(b"kych") {
+        let k = apple::keychain_bytes(&read_apple(&mut f, len)?)?;
+        return Ok(apple_result(k.hash(), 23100, "Apple Keychain", "keychain"));
     }
     if sig.starts_with(b"Rar!\x1a\x07") {
         return archives::rar(&mut f, member);
     }
     if sig.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        return archives::seven(&mut f);
+        return archives::seven(&mut f, member);
     }
     if sig == [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] {
         return office(path);
@@ -93,11 +151,9 @@ pub fn extract(path: &Path, member: Option<usize>) -> Result<Extracted> {
         }
         return pdf(path);
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    if ["mdb", "accdb"].contains(&ext.as_str()) {
+        return Err("文件缺少 Access Jet 或 ACE 签名。".into());
+    }
     if [
         "rar", "7z", "doc", "xls", "ppt", "docx", "xlsx", "pptx", "pdf", "zip",
     ]
@@ -120,6 +176,19 @@ pub fn extract(path: &Path, member: Option<usize>) -> Result<Extracted> {
     }
     // Text inputs remain untouched and retain the user's manual hash-mode selection.
     Ok(extracted(text.into(), 0, "哈希文本（请确认算法）"))
+}
+
+fn read_apple(file: &mut File, len: u64) -> Result<Vec<u8>> {
+    if len > apple::FILE_LIMIT {
+        return Err("Apple 文件超过 128 MiB 解析上限。".into());
+    }
+    read_at(file, 0, len as usize)
+}
+
+fn apple_result(hash: String, mode: u32, format: &str, kind: &str) -> Extracted {
+    let mut result = extracted(hash, mode, format);
+    result.apple = Some(kind.into());
+    result
 }
 struct ZipEntry {
     index: usize,
@@ -661,6 +730,41 @@ fn pdf(path: &Path) -> Result<Extracted> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recognizes_access_database_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, signature, version, expected) in [
+            ("renamed.bin", b"Standard Jet DB", 0, "Jet 3"),
+            ("legacy.mdb", b"Standard Jet DB", 1, "Jet 4"),
+            ("database.accdb", b"Standard ACE DB", 2, "ACCDB"),
+        ] {
+            let mut header = [0u8; 64];
+            header[1] = 1;
+            header[4..19].copy_from_slice(signature);
+            header[0x14] = version;
+            let path = dir.path().join(name);
+            std::fs::write(&path, header).unwrap();
+            assert!(extract(&path, None).err().unwrap().contains(expected));
+        }
+        let path = dir.path().join("invalid.mdb");
+        std::fs::write(&path, b"plain text instead of a database").unwrap();
+        assert!(extract(&path, None).err().unwrap().contains("缺少 Access"));
+    }
+
+    #[test]
+    fn imports_apple_formats() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import");
+        for (name, mode, kind) in [
+            ("itunes-manifest-9.plist", 14700, "itunes"),
+            ("itunes-manifest-10.plist", 14800, "itunes"),
+            ("keychain.kych", 23100, "keychain"),
+            ("iwork-encrypted.pages", 23300, "iwork"),
+        ] {
+            let result = extract(&base.join(name), None).unwrap();
+            assert_eq!(result.mode, mode, "{name}");
+            assert_eq!(result.apple.as_deref(), Some(kind), "{name}");
+        }
+    }
     #[test]
     fn truncated_data_is_rejected() {
         for n in 0..80 {

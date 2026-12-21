@@ -207,6 +207,7 @@ pub fn extract(path: &Path, spec: &Spec) -> Result<crate::import::Extracted> {
         note: "已读取所选卷头。参数需与容器创建设置一致；未挂载或修改容器。".into(),
         members: vec![],
         selected: None,
+        apple: None,
     })
 }
 fn effective_password(password: &[u8], spec: &Spec) -> Result<(Vec<u8>, Option<u32>)> {
@@ -288,7 +289,7 @@ fn xts<C: BlockEncrypt + BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16>
     let second = C::new_from_slice(secondary).unwrap();
     let mut tweak = GenericArray::default();
     second.encrypt_block(&mut tweak);
-    for chunk in data.as_chunks_mut::<16>().0 {
+    for chunk in data.chunks_exact_mut(16) {
         let mut block = GenericArray::clone_from_slice(chunk);
         for (v, t) in block.iter_mut().zip(&tweak) {
             *v ^= t;

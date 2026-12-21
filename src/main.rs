@@ -2,8 +2,8 @@
 
 use base64::Engine as _;
 use hashhelm::{
-    app_log, containers, diagnostics, engine, import, platform, preflight, profile, scheduler,
-    settings, startup, updater, verification,
+    app_log, containers, diagnostics, engine, hashes, import, platform, preflight, profile,
+    scheduler, settings, startup, updater, verification,
 };
 use serde_json::{Value, json};
 use std::{
@@ -29,6 +29,12 @@ enum Msg {
 }
 
 fn main() {
+    if let Some(pid) = std::env::args()
+        .skip(1)
+        .find_map(|arg| arg.strip_prefix("--hashhelm-wait-pid=").and_then(|v| v.parse::<u32>().ok()))
+    {
+        platform::wait_for_process_exit(pid, std::time::Duration::from_secs(20));
+    }
     if let Some(code) = platform::guardian_entry() {
         std::process::exit(code);
     }
@@ -51,6 +57,11 @@ fn main() {
 }
 fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
     let root = engine::root();
+    // A restarted build removes the previous update leftovers once the old process is gone.
+    let install_root = updater::install_root(&root);
+    for leftover in [".hashhelm-update-tmp", ".hashhelm-update-old"] {
+        let _ = std::fs::remove_dir_all(install_root.join(leftover));
+    }
     if std::env::args().any(|s| s == "--hashhelm-platform-info" || s == "--forenhc-platform-info") {
         let data = platform::data_dir(&root).map_err(std::io::Error::other)?;
         println!(
@@ -109,6 +120,7 @@ fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                 .replace("/* WORKBENCH */", include_str!("../ui/workbench.js"))
                 .replace("/* UPDATES */", include_str!("../ui/updates.js"))
                 .replace("/* TOOLS */", include_str!("../ui/tools.js"))
+                .replace("/* HASHES */", include_str!("../ui/hashes.js"))
                 .replace(
                     "<!-- LICENSE -->",
                     &include_str!("../LICENSE")
@@ -198,10 +210,37 @@ fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                 app_log::response(&value);
                 if value["type"]=="diagnosed" && let Ok(report)=serde_json::from_value::<diagnostics::Report>(value["report"].clone()) {task_queue.inventory(report);}
                 if matches!(value["type"].as_str(),Some("diagnosed" | "diagnose_error")) {engine_gate.store(false,Ordering::SeqCst);}
-                if matches!(value["type"].as_str(), Some("finished" | "error" | "imported" | "import_error" | "results" | "results_error" | "profile_done" | "profile_error" | "diagnosed" | "diagnose_error" | "preflight_done" | "preflight_error" | "file_verified" | "file_verify_error" | "plan_probe_done" | "plan_probe_error")) {
+                if matches!(value["type"].as_str(), Some("finished" | "error" | "imported" | "import_error" | "results" | "results_error" | "profile_done" | "profile_error" | "diagnosed" | "diagnose_error" | "preflight_done" | "preflight_error" | "file_verified" | "file_verify_error" | "plan_probe_done" | "plan_probe_error" | "hash_done" | "hash_error")) {
                     running.store(false, Ordering::SeqCst);
                 }
                 let _ = webview.evaluate_script(&format!("window.receive({value})"));
+                if value["type"] == "update_installed" {
+                    let _ = settings.flush();
+                    let exe = root.join(updater::executable_relative());
+                    let mut command = std::process::Command::new(&exe);
+                    command
+                        .arg(format!("--hashhelm-wait-pid={}", std::process::id()))
+                        .current_dir(&root)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x08000000);
+                    }
+                    match command.spawn() {
+                        Ok(_) => {
+                            app_log::event("info", "update_restarting", json!({"build":value["build"]}));
+                            *control = ControlFlow::Exit;
+                        }
+                        Err(error) => {
+                            app_log::event("error", "update_restart_failed", json!({"message":error.to_string()}));
+                            let message = json!({"type":"update_error","id":value["id"],"code":"restart"});
+                            let _ = webview.evaluate_script(&format!("window.receive({message})"));
+                        }
+                    }
+                }
             }
             Event::UserEvent(Msg::Request(body)) => {
                 let Ok(req) = serde_json::from_str::<Value>(&body) else { return; };
@@ -225,6 +264,15 @@ fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {reply(json!({"type":"update_error","id":id,"code":"not_available"}));}
                     },
                     "update_cancel" => updates.cancel(),
+                    "update_install" => {
+                        let id=req["id"].as_u64().unwrap_or(0);
+                        if running.load(Ordering::SeqCst) || task_queue.busy() {
+                            reply(json!({"type":"update_error","id":id,"code":"busy_tasks"}));
+                        } else {
+                            let proxy=proxy.clone();
+                            updates.install(root.clone(),id,move |v|{let _=proxy.send_event(Msg::Reply(v));});
+                        }
+                    },
                     "update_open_folder" => {
                         if let Some(path)=updates.saved_folder() && let Err(message)=platform::open_directory(&path) {
                             reply(json!({"type":"notice","message":message}));
@@ -350,15 +398,34 @@ fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                             };let _=proxy.send_event(Msg::Reply(value));
                         });
                     }
+                    "hash_catalog" | "hash_identify" | "hash_prepare" => {
+                        if running.swap(true, Ordering::SeqCst) { reply(json!({"type":"rejected","message":"请等待当前操作结束"})); return; }
+                        cancel.store(false, Ordering::SeqCst);
+                        let exe=PathBuf::from(req["engine"].as_str().unwrap_or(""));
+                        let id=req["id"].clone();let request=req.clone();let data=data.clone();let proxy=proxy.clone();let cancel=cancel.clone();
+                        std::thread::spawn(move || {
+                            let result=(|| -> Result<Value,String> {
+                                let options:hashes::FormatOptions=serde_json::from_value(request.get("options").cloned().unwrap_or(json!({}))).map_err(|e|e.to_string())?;
+                                match request["op"].as_str().unwrap_or("") {
+                                    "hash_catalog"=>hashes::catalog(&exe,&data,&cancel),
+                                    "hash_identify"=>hashes::identify(&exe,&data,&request["input"],&options,&cancel),
+                                    _=>hashes::prepare(&exe,&data,&request["input"],request["mode"].as_str().and_then(|s|s.parse().ok()).ok_or("算法编号无效")?,&options,&cancel),
+                                }
+                            })();
+                            let value=match result {Ok(value)=>json!({"type":"hash_done","id":id,"op":request["op"],"value":value}),Err(message)=>json!({"type":"hash_error","id":id,"op":request["op"],"message":message})};
+                            let _=proxy.send_event(Msg::Reply(value));
+                        });
+                    }
                     "results" => {
                         if running.swap(true, Ordering::SeqCst) { reply(json!({"type":"rejected","message":"请等待当前任务结束后查看结果"})); return; }
                         cancel.store(false, Ordering::SeqCst);
                         let exe=PathBuf::from(req["engine"].as_str().unwrap_or(""));
                         let target=PathBuf::from(req["target"].as_str().unwrap_or(""));
-                        let mode=req["mode"].as_str().and_then(|s|s.parse::<u32>().ok());
-                        let pot=data.join("recovered.potfile");let request_id=req["id"].clone();let proxy=proxy.clone();let cancel=cancel.clone();
+                        let options=req.get("options").cloned().unwrap_or(json!({}));
+                        let queries=req.get("queries").cloned().unwrap_or_else(||json!([{ "mode":req["mode"],"potfileName":"recovered.potfile","options":options }]));
+                        let request_id=req["id"].clone();let proxy=proxy.clone();let cancel=cancel.clone();let data=data.clone();
                         std::thread::spawn(move || {
-                            let value=match mode.ok_or_else(||"无效的哈希类型".to_owned()).and_then(|m|engine::results_with_cancel(&exe,&target,m,&pot,&cancel)) {
+                            let value=match hashes::results(&exe,&data,&target,&queries,&cancel) {
                                 Ok(entries)=>json!({"type":"results","id":request_id,"entries":entries}),
                                 Err(message)=>json!({"type":"results_error","id":request_id,"message":message})
                             };
@@ -389,12 +456,13 @@ fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut record=if let Some(spec)=&spec{verification::record_container(&path,spec.clone(),&cancel)?}else{verification::record(&path,extracted.selected,extracted.format.clone(),&cancel)?};
                                 if before.sha256!=record.sha256||before.size!=record.size||before.container!=record.container{return Err("分析期间原文件或密钥文件发生改变，请重新导入".into());}
                                 record.member=extracted.selected;
+                                record.apple=extracted.apple.clone();
                                 record.member_name=extracted.selected.and_then(|index|extracted.members.iter().find(|m|m.index==index)).map(|m|m.name.clone());
                                 if cancel.load(Ordering::SeqCst) { return Err("导入已取消".into()); }
                                 let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
                                 let dir=data.join("imports").join(stamp.to_string());std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
                                 let hash_path=dir.join("target.hash");std::fs::write(&hash_path,format!("{}\n",extracted.hash)).map_err(|e|e.to_string())?;
-                                let result=json!({"type":"imported","id":id,"source":path,"hashPath":hash_path,"mode":extracted.mode,"format":extracted.format,"note":extracted.note,"members":extracted.members,"selected":extracted.selected,"recordPath":dir.join("source.json"),"modes":record.container.as_ref().map(|r|r.spec.modes()),"container":record.container,"verification":record});
+                                let result=json!({"type":"imported","id":id,"source":path,"hashPath":hash_path,"mode":extracted.mode,"format":extracted.format,"note":extracted.note,"members":extracted.members,"selected":extracted.selected,"recordPath":dir.join("source.json"),"modes":record.container.as_ref().map(|r|r.spec.modes()),"container":record.container,"verification":record,"apple":extracted.apple});
                                 std::fs::write(dir.join("source.json"),result.to_string()).map_err(|e|e.to_string())?;Ok(result)
                             })();
                             let _=proxy.send_event(Msg::Reply(result.unwrap_or_else(|message|json!({"type":"import_error","id":id,"message":message}))));
@@ -439,7 +507,14 @@ fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "export" => {
                         let progress = req["kind"].as_str() == Some("progress");
-                        let filename = match req["kind"].as_str() {Some("progress")=>"hashhelm-progress.json",Some("diagnostic")=>"hashhelm-diagnostics.json",Some("template")=>"hashhelm-template.json",Some("verification")=>"hashhelm-verification.json",_=>"hashhelm-log.txt"};
+                        let filename = match req["kind"].as_str() {
+                            Some("progress") => "hashhelm-progress.json",
+                            Some("diagnostic") => "hashhelm-diagnostics.json",
+                            Some("template") => "hashhelm-template.json",
+                            Some("verification") => "hashhelm-verification.json",
+                            Some("calendar") => "hashhelm-dates.txt",
+                            _ => "hashhelm-log.txt",
+                        };
                         if let Some(path) = rfd::FileDialog::new().set_parent(&window).set_file_name(filename).save_file() {
                             let result = std::fs::write(path, req["text"].as_str().unwrap_or(""));
                             let message = match result { Ok(()) => if progress { "进度快照已导出" } else { "文件已导出" }.to_string(), Err(e) => e.to_string() };

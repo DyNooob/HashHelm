@@ -56,7 +56,7 @@ bash scripts/build-unix.sh --with-hashcat
 
 `xcode-select --install` 只在没有 Command Line Tools 时由用户执行。脚本构建当前 Mac
 的原生架构，Apple Silicon 不依赖 Rosetta，Intel 也独立构建。
-最终目录为 `dist/HashHelm-0.11.0-macos-arm64` 或 `...-macos-x64`。
+最终目录为 `dist/HashHelm-0.9.0-macos-arm64` 或 `...-macos-x64`。
 
 包内 Hashcat 8 的 Mach-O 最低系统版本为 macOS 15，应用包声明相同要求。
 macOS 包生成 DigiForensics ICNS 图标，并使用 ad-hoc 开发签名。
@@ -115,7 +115,6 @@ python3 scripts/package_unix.py --engine-dir "$HASHCAT_SOURCE" --output dist/my-
 | Windows | 便携目录旁的 assets/hashcat | 便携目录内 `workspace` |
 
 macOS 不把可变数据写进 `.app`，避免资源只读和应用签名失效。
-macOS 引擎基于固定的 Hashcat 8.0.0 提交，仅把会话 PID 锁的位置改到现有 `--cache-path` 目录；补丁在 `scripts/patch-hashcat-macos.py`，不改算法或参数。CI 会在引擎运行中及强制结束后校验应用签名。
 引擎查询和未指定 `--cache-path` 的命令统一使用工作区的 `cache`，不打包构建机缓存；包内引擎运行后会再次检查应用签名。
 Linux 在程序目录创建空的 `portable.flag` 后，可使用旁边的 `workspace`；目录必须可写。
 也可用绝对路径 `HASHHELM_DATA_DIR` 覆盖数据目录。
@@ -180,7 +179,7 @@ DigiForensics（https://digiforensics.cn）是品牌站点；Foren DEV（https:/
 
 `Cargo.toml` 控制 SemVer 版本，`HASHHELM_BUILD_NUMBER` 控制同版本的构建编号，默认 1，范围 1–2147483647。重新分发同一版本的不同构建时递增编号，并在编译、打包和 Foren DEV 后台保持一致。Windows PowerShell 可在构建前设置 `$env:HASHHELM_BUILD_NUMBER='2'`；macOS/Linux 使用 `export HASHHELM_BUILD_NUMBER=2`。
 
-在 Foren DEV 后台为 HashHelm 新建版本草稿，填写版本、构建编号、系统、架构、不可变的 HTTPS 包地址、整个归档的 SHA-256 与字节数，核对后发布。Windows 默认发布 offline 包；lite 包可留在下载页。同一构建不混用源码包与客户端二进制包。不要覆盖已发布 URL 的文件。
+在 Foren DEV 后台为 HashHelm 新建版本草稿，填写版本、构建编号、系统、架构、不可变的 HTTPS 包地址、整个归档的 SHA-256 与字节数，核对后发布。Windows 首次安装提供 offline 包（含 WebView2 固定版）；更新渠道建议填 `*-lite.7z`（不含 `runtime/webview2`，自动更新会保留本机已有运行时）。CI 同时构建 offline 与 lite 包并上传到构建产物；更新元数据里的 `url`、`sha256`、`size_bytes` 需对应 lite 包（取自 `size-report-lite.json`）。同一构建不混用源码包与客户端二进制包。不要覆盖已发布 URL 的文件。
 
 服务没有可用新版时，界面按产品约定显示“当前已是最新版本”，不展示下载入口；它仅表示当前渠道没有可用的更新包。更新服务故障不会影响恢复任务。开发时可显式运行 `cargo run --no-default-features --bin update-check` 验证公开接口与 ETag 缓存；CI 不依赖线上更新服务存活。前端更新状态回归：`node scripts/update-tests.mjs`。
 
@@ -191,3 +190,9 @@ DigiForensics（https://digiforensics.cn）是品牌站点；Foren DEV（https:/
 已完成编译且确认产物对应当前源码时，可用 `scripts/package.ps1 -SkipBuild` 打包；脚本仍检查版本、构建、系统和架构。默认路径仍会编译。macOS/Linux 的拖拽使用系统逻辑坐标；原生窗口与拖拽实际体验需在对应系统验收。
 
 会话与原生范围检查回归：`node scripts/session-ui-tests.mjs`。可选真实引擎验收：先 `cargo build --release --locked --no-default-features --bin session-check`，再 `python scripts/session-recovery-tests.py`；后者需要可用计算设备，使用公开测试哈希和短时掩码，不使用用户文件。
+
+## 将 Windows 构建产物放到其他磁盘
+
+源目录空间不足时，可设置 `CARGO_TARGET_DIR` 到有空间的磁盘，随后使用 `powershell -File scripts/package.ps1 -SkipBuild -OutputRoot E:\HashHelm-builds\packages`。产物、暂存和大小报告都写入指定目录；已有便携包和任务数据不会被清理。源码包也可用 `python scripts/package-source.py --output-dir E:\HashHelm-builds\packages` 导出。
+
+哈希工具的原生回归：先构建 `hash-tools`，设置 `HASHHELM_TOOL_DIR`、`HASHHELM_ENGINE`、`HASHHELM_TEST_OUTPUT` 后运行 `python scripts/hash-tools-tests.py`。默认用公开合成哈希执行小字典恢复；`HASHHELM_RECOVERY_TESTS=0` 只检查格式与识别。前端流程回归为 `node scripts/hash-tools-tests.mjs`。

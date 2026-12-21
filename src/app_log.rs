@@ -120,6 +120,7 @@ pub fn response(value: &Value) {
     if matches!(
         kind,
         "error"
+            | "hash_error"
             | "import_error"
             | "results_error"
             | "profile_error"
@@ -135,6 +136,7 @@ pub fn response(value: &Value) {
     } else if matches!(
         kind,
         "finished"
+            | "hash_done"
             | "imported"
             | "results"
             | "profile_done"

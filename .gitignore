@@ -1,0 +1,17 @@
+/target/
+/downloads/
+/vendor/
+/dist/
+/runtime/
+*.log
+
+/workspace/
+/tests/browser/node_modules/
+/target-release.WebView2/
+*.WebView2/
+
+/tests/python-deps/
+/tests/python-deps-v5/
+/research/
+__pycache__/
+*.pyc

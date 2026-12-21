@@ -328,14 +328,14 @@ fn seven_hash(
         return Err("7z IV 过长".into());
     }
     iv[..iv_len].copy_from_slice(iv_raw);
-    if packed == 0
-        || packed > 8 * 1024 * 1024
-        || !packed.is_multiple_of(16)
-        || aes.unpack > packed
-        || crc_len == 0
-        || crc_len > 8 * 1024 * 1024
+    if packed == 0 || !packed.is_multiple_of(16) || aes.unpack > packed || crc_len == 0 {
+        return Err("7z 验证流结构无效".into());
+    }
+    if offset
+        .checked_add(packed)
+        .is_none_or(|end| f.metadata().map(|m| end > m.len()).unwrap_or(true))
     {
-        return Err("7z 验证块超过当前 8 MiB 上限或结构无效".into());
+        return Err("7z 加密流超出文件边界".into());
     }
     let (kind, attributes) = if let Some(coder) = coders.get(1) {
         match coder.id.as_slice() {
@@ -347,15 +347,37 @@ fn seven_hash(
     } else {
         (0, String::new())
     };
-    if kind == 0 && crc_len != aes.unpack {
-        return Err("7z 原始块 CRC 范围不完整".into());
+    let output_size = coders.last().unwrap().unpack;
+    if crc_len > output_size {
+        return Err("7z CRC 范围超过解码数据".into());
     }
-    let payload = read_at(f, offset, packed as usize)?;
+    // Hashcat 11600 checks the CRC of the first substream. Retain its CBC prefix,
+    // not the entire solid block. This is not the unsupported type-128 padding test.
+    let needed = if kind == 0 {
+        crc_len
+    } else {
+        crc_len
+            .checked_mul(105)
+            .and_then(|n| n.checked_add(3250))
+            .ok_or("7z 长度溢出")?
+            / 100
+    };
+    let payload_size = needed.checked_add(15).ok_or("7z 长度溢出")? / 16 * 16;
+    let payload_size = packed.min(payload_size);
+    if payload_size > 8 * 1024 * 1024 || crc_len > 8 * 1024 * 1024 {
+        return Err("7z 首个可校验文件仍超过 Hashcat 的验证块范围；请选择以小文件开头的压缩块。8 MiB 限制针对验证数据，不是压缩包总大小。".into());
+    }
+    let unpack_size = if kind == 0 {
+        crc_len
+    } else {
+        aes.unpack.min(payload_size)
+    };
+    let payload = read_at(f, offset, payload_size as usize)?;
     let mut hash = format!(
-        "$7z${kind}${cycles}${salt_len}${}${iv_len}${}${crc}${packed}${}${}",
+        "$7z${kind}${cycles}${salt_len}${}${iv_len}${}${crc}${payload_size}${}${}",
         hex(salt),
         hex(&iv),
-        aes.unpack,
+        unpack_size,
         hex(&payload)
     );
     if kind != 0 {
@@ -455,7 +477,7 @@ fn encoded_seven(f: &mut File, h: &[u8]) -> Result<Extracted> {
     result.format = "7z · 加密文件名".into();
     Ok(result)
 }
-pub(super) fn seven(f: &mut File) -> Result<Extracted> {
+pub(super) fn seven(f: &mut File, selection: Option<usize>) -> Result<Extracted> {
     let start = read_at(f, 0, 32)?;
     if crc32fast::hash(&start[12..]) != u32le(&start, 8)? {
         return Err("7z 起始头 CRC 错误".into());
@@ -485,6 +507,13 @@ pub(super) fn seven(f: &mut File) -> Result<Extracted> {
         128 * 1024,
     )
     .map_err(fail)?;
+    let archive_large = archive.files.len() > 20000
+        || archive
+            .files
+            .iter()
+            .try_fold(0u64, |n, e| n.checked_add(e.size))
+            .is_none_or(|n| n > 1024 * 1024 * 1024);
+    let mut candidates = Vec::new();
     for (block_index, block) in archive.blocks.iter().enumerate() {
         let ordered = block.ordered_coder_iter().collect::<Vec<_>>();
         if ordered.len() != block.coders.len()
@@ -505,15 +534,18 @@ pub(super) fn seven(f: &mut File) -> Result<Extracted> {
             continue;
         }
         let entry = archive.files.iter().enumerate().find(|(i, e)| {
-            archive.stream_map.file_block_index[*i] == Some(block_index) && e.has_stream
+            archive.stream_map.file_block_index[*i] == Some(block_index)
+                && e.has_stream
+                && e.size > 0
         });
-        let (crc, crc_len) = if block.has_crc {
-            (block.crc as u32, block.get_unpack_size())
-        } else if let Some((_, entry)) = entry.filter(|(_, e)| e.has_crc) {
-            (entry.crc as u32, entry.size)
-        } else {
-            continue;
-        };
+        let (crc, crc_len, file_index) =
+            if let Some((index, entry)) = entry.filter(|(_, e)| e.has_crc && e.size > 0) {
+                (entry.crc as u32, entry.size, Some(index))
+            } else if block.has_crc {
+                (block.crc as u32, block.get_unpack_size(), None)
+            } else {
+                continue;
+            };
         let coders = ordered
             .iter()
             .map(|(i, c)| Coder {
@@ -526,7 +558,51 @@ pub(super) fn seven(f: &mut File) -> Result<Extracted> {
             .checked_add(archive.pack_pos())
             .and_then(|v| v.checked_add(archive.stream_map.pack_stream_offsets()[first]))
             .ok_or("7z 偏移溢出")?;
-        return seven_hash(f, pos, archive.pack_sizes()[first], &coders, crc, crc_len);
+        candidates.push((
+            crc_len,
+            archive.pack_sizes()[first],
+            pos,
+            coders,
+            crc,
+            file_index,
+            block.get_unpack_size(),
+        ));
     }
-    Err("未找到受支持的 7z 加密块；可能没有加密或使用暂不支持的编码链".into())
+    candidates.sort_by_key(|c| (c.0, c.1));
+    let mut last_error = None;
+    for (crc_len, packed, pos, coders, crc, index, block_size) in &candidates {
+        if selection.is_some() && selection != *index {
+            continue;
+        }
+        match seven_hash(f, *pos, *packed, coders, *crc, *crc_len) {
+            Ok(mut result) => {
+                if (archive_large || *block_size > 8 * 1024 * 1024 || selection.is_some())
+                    && index.is_some()
+                {
+                    let selected = index.unwrap();
+                    result.selected = Some(selected);
+                    let entry = &archive.files[selected];
+                    result.members = vec![Member {
+                        index: selected,
+                        name: entry.name.clone(),
+                        mode: 11600,
+                        size: entry.size,
+                    }];
+                    result.note = format!(
+                        "已使用小文件的 CRC 和密文前缀生成恢复任务（校验 {} 字节）；密码验证仅覆盖所选文件，不表示整个压缩包已验证。原文件未修改。",
+                        entry.size
+                    );
+                }
+                return Ok(result);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        if selection.is_some() {
+            "所选 7z 项目不是可独立校验的块首文件".into()
+        } else {
+            "未找到受支持的 7z 加密块；可能没有加密或使用暂不支持的编码链".into()
+        }
+    }))
 }

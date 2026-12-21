@@ -25,6 +25,9 @@ pub struct SourceRecord {
     pub format: String,
     #[serde(default)]
     pub container: Option<crate::containers::Record>,
+    /// "itunes" | "keychain" | "iwork" when an Apple verifier applies.
+    #[serde(default)]
+    pub apple: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -97,6 +100,7 @@ pub fn record(
         member_name: None,
         format,
         container: None,
+        apple: None,
     })
 }
 pub fn record_container(
@@ -114,6 +118,7 @@ pub fn record_container(
         member_name: None,
         format: "VeraCrypt · PBKDF2 卷头".into(),
         container: Some(container),
+        apple: None,
     })
 }
 pub fn load_record(path: &Path, data: &Path) -> Result<SourceRecord> {
@@ -273,6 +278,77 @@ fn pdf_verify(file: File, pass: &[u8], out: &mut dyn Write) -> Result<(String, S
         output.count,
     ))
 }
+fn seven_member_verify(mut file: File, pass: &str, member: usize) -> Result<(String, String, u64)> {
+    let password: sevenz_rust2::Password = pass.into();
+    let archive = sevenz_rust2::Archive::read_with_memory_limit(&mut file, &password, 128 * 1024)
+        .map_err(err)?;
+    let entry = archive.files.get(member).ok_or("所选 7z 项目已不存在")?;
+    if !entry.has_stream || !entry.has_crc || entry.size == 0 || entry.size > MAX_OUTPUT {
+        return Err("所选 7z 项目不具有可验证的数据或超出验证范围".into());
+    }
+    let block = archive.stream_map.file_block_index[member].ok_or("所选 7z 项目缺少压缩块")?;
+    let first = archive
+        .files
+        .iter()
+        .enumerate()
+        .find(|(i, e)| {
+            archive.stream_map.file_block_index[*i] == Some(block) && e.has_stream && e.size > 0
+        })
+        .map(|(i, _)| i);
+    if first != Some(member) {
+        return Err("仅能独立验证固实块开头的文件，请重新导入".into());
+    }
+    let name = entry.name.clone();
+    let size = entry.size;
+    let expected_crc = entry.crc;
+    let mut verified = false;
+    sevenz_rust2::BlockDecoder::new_with_memory_limit(
+        1,
+        128 * 1024,
+        block,
+        &archive,
+        &password,
+        &mut file,
+    )
+    .for_each_entries(&mut |item, reader| {
+        if !item.has_stream || item.size == 0 {
+            return Ok(true);
+        }
+        if item.name != name || item.size != size || item.crc != expected_crc {
+            return Err(sevenz_rust2::Error::Other("7z 项目顺序不一致".into()));
+        }
+        let mut crc = crc32fast::Hasher::new();
+        let mut total = 0u64;
+        let mut buffer = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > size {
+                return Err(sevenz_rust2::Error::Other("7z 内容超出声明大小".into()));
+            }
+            crc.update(&buffer[..n]);
+        }
+        if total != size || u64::from(crc.finalize()) != expected_crc {
+            return Err(sevenz_rust2::Error::Other(
+                "7z 所选文件 CRC 校验失败".into(),
+            ));
+        }
+        verified = true;
+        Ok(false)
+    })
+    .map_err(err)?;
+    if !verified {
+        return Err("7z 未读取到所选文件".into());
+    }
+    Ok((
+        format!("7z 所选文件：{name}"),
+        "7z 解密 / 解压 / 所选文件 CRC32（未验证其余文件）".into(),
+        size,
+    ))
+}
 fn seven_verify(
     file: File,
     pass: &str,
@@ -283,6 +359,15 @@ fn seven_verify(
         sevenz_rust2::ArchiveReader::new_with_memory_limit(file, pass.into(), 128 * 1024)
             .map_err(err)?;
     archive.set_thread_count(1);
+    let entries = &archive.archive().files;
+    if entries.len() > 20000
+        || entries
+            .iter()
+            .try_fold(0u64, |n, e| n.checked_add(e.size))
+            .is_none_or(|n| n > MAX_OUTPUT)
+    {
+        return Err("此 7z 超出全包验证/导出的 20000 项或 1 GiB 范围；可验证所选小文件，并用原软件输入密码解压。".into());
+    }
     let mut zip = if export {
         Some(zip::ZipWriter::new(tempfile::tempfile().map_err(err)?))
     } else {
@@ -449,6 +534,108 @@ pub fn execute(request: Request, cancel: &AtomicBool) -> Result<Receipt> {
             fingerprint_scope: "container_header".into(),
         });
     }
+    if let Some(kind) = &record.apple {
+        if request.destination.is_some() && kind != "iwork" {
+            return Err(
+                "该 Apple 格式仅验证恢复的密码，不导出解密副本；请用原软件或系统工具打开原文件"
+                    .into(),
+            );
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("操作已取消".into());
+        }
+        let mut bytes = Vec::new();
+        File::open(&record.source)
+            .map_err(err)?
+            .take(crate::apple::FILE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        let size = bytes.len() as u64;
+        if size > crate::apple::FILE_LIMIT {
+            return Err("Apple 文件超过 128 MiB 解析上限。".into());
+        }
+        let sha = hex(&Sha256::digest(&bytes));
+        if sha != record.sha256 || size != record.size {
+            return Err("原文件已改变，请重新导入后验证".into());
+        }
+        let pass = password(&request.password_hex)?;
+        let mut export_bytes = None;
+        let (scope, method, label) = match kind.as_str() {
+            "itunes" => {
+                let i = crate::apple::itunes_manifest(&bytes)?;
+                crate::apple::itunes_verify(&i, &pass)?;
+                (
+                    "iTunes/iOS 备份密码校验值（WPKY）",
+                    "PBKDF2 / AES-KW 校验值比对",
+                    "itunes",
+                )
+            }
+            "keychain" => {
+                let k = crate::apple::keychain_bytes(&bytes)?;
+                crate::apple::keychain_verify(&k, &pass)?;
+                (
+                    "Apple Keychain 主密钥（DbBlob）",
+                    "PBKDF2-SHA1 / 3DES-CBC 填充校验",
+                    "keychain",
+                )
+            }
+            "iwork" => {
+                let i = crate::apple::iwork_from_zip(&bytes)?;
+                if request.destination.is_some() {
+                    export_bytes = Some(crate::apple::iwork_decrypt(&i, &pass, &bytes)?);
+                } else {
+                    crate::apple::iwork_verify(&i, &pass)?;
+                }
+                (
+                    "Apple iWork 密码校验值",
+                    "PBKDF2-SHA1 / AES-128-CBC 校验值比对",
+                    "iwork",
+                )
+            }
+            _ => return Err("该类型尚无独立原文件验证器".into()),
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err("操作已取消".into());
+        }
+        let after = fingerprint_file(&mut File::open(&record.source).map_err(err)?, cancel)?;
+        if after != (record.sha256.clone(), record.size) {
+            return Err("验证期间原文件发生改变，结果已作废".into());
+        }
+        let mut destination = None;
+        if let Some(plain) = export_bytes {
+            let dest = request.destination.as_ref().ok_or("缺少导出路径")?;
+            if dest.exists() {
+                return Err("目标文件已存在，请另选名称（不会覆盖原文件）".into());
+            }
+            let mut temp = tempfile::NamedTempFile::new_in(dest.parent().ok_or("无效的导出路径")?)
+                .map_err(err)?;
+            std::io::Write::write_all(&mut temp, &plain).map_err(err)?;
+            temp.as_file().sync_all().map_err(err)?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err("操作已取消".into());
+            }
+            temp.persist_noclobber(dest).map_err(err)?;
+            destination = Some(dest.clone());
+        }
+        return Ok(Receipt {
+            status: "verified".into(),
+            fingerprint_scope: "file".into(),
+            source: record.source.clone(),
+            source_sha256: record.sha256.clone(),
+            scope: if destination.is_some() {
+                format!("{scope} · 已导出解密副本")
+            } else {
+                scope.to_string()
+            },
+            method: format!("{method} · {label}"),
+            bytes: size,
+            destination,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        });
+    }
     let mut file = File::open(&record.source).map_err(err)?;
     let (sha, size) = fingerprint_file(&mut file, cancel)?;
     if sha != record.sha256 || size != record.size {
@@ -488,7 +675,11 @@ pub fn execute(request: Request, cancel: &AtomicBool) -> Result<Receipt> {
         let pass = std::str::from_utf8(&pass)
             .map_err(|_| "此文件格式的原文件验证需要 UTF-8 密码；请使用原软件验证这些字节")?;
         if signature.starts_with(b"7z\xbc\xaf\x27\x1c") {
-            seven_verify(file, pass, out, export)?
+            if !export && let Some(member) = record.member {
+                seven_member_verify(file, pass, member)?
+            } else {
+                seven_verify(file, pass, out, export)?
+            }
         } else if signature.starts_with(b"Rar!\x1a\x07") {
             rar_verify(&record.source, pass, out, export)?
         } else if signature == [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] {
@@ -627,6 +818,32 @@ mod tests {
             destination,
         }
     }
+
+    #[test]
+    fn verifies_and_exports_iwork_without_overwriting() {
+        let cancel = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let source = base().join("iwork-encrypted.pages");
+        let extracted = crate::import::extract(&source, None).unwrap();
+        let mut record = record(&source, None, extracted.format, &cancel).unwrap();
+        record.apple = extracted.apple;
+        let output = dir.path().join("decrypted.pages");
+        let make_request = |pass: &str| Request {
+            record: record.clone(),
+            password_hex: hex(pass.as_bytes()),
+            destination: Some(output.clone()),
+        };
+
+        assert!(execute(make_request("wrong"), &cancel).is_err());
+        assert!(!output.exists());
+        let receipt = execute(make_request("hashcat"), &cancel).unwrap();
+        assert_eq!(receipt.destination.as_ref(), Some(&output));
+        assert_eq!(receipt.source_sha256, record.sha256);
+        let plain = std::fs::read(&output).unwrap();
+        assert!(execute(make_request("hashcat"), &cancel).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), plain);
+    }
+
     #[test]
     fn changed_source_and_cancel_never_export() {
         let dir = tempfile::tempdir().unwrap();

@@ -27,14 +27,19 @@ window.HC = (() => {
   if(c.increment&&['3','6','7'].includes(c.attack)&&(!Number.isInteger(Number(c.incrementMin))||Number(c.incrementMin)<1))throw Error('递增起始长度无效');
   for(const v of Object.values(c))if(typeof v==='string'&&v.includes('\0'))throw Error('参数中不能包含空字符');
  }
+ function formatArgs(c){
+  const a=[];if(c.hashMode==='4000'){if(!c.recipe?.trim())throw Error('Hash Recipe 模式需要填写表达式');if(c.recipe.length>4096||/[\0\r\n]/.test(c.recipe))throw Error('哈希表达式过长或包含换行');a.push('--hash-recipe',c.recipe);}
+  if(c.username)a.push('--username');if(c.hexSalt)a.push('--hex-salt');
+  if(c.separator){if(!/^[!-~]$/.test(c.separator))throw Error('分隔符需为一个可见 ASCII 字符');a.push('--separator',c.separator);}return a;
+ }
  function argv(c,data){validate(c);const m=c.attack,r=data.replaceAll('\\','/');
-  const a=['-m',c.hashMode,'-a',m,'--session',c.session,'--restore-file-path',r+'/'+c.session+'.restore','--cache-path',r+'/cache','--potfile-path',r+'/recovered.potfile','--logfile-disable','--status','--status-timer',String(c.statusTimer||'1')];
+  const a=['-m',c.hashMode,'-a',m,'--session',c.session,'--restore-file-path',r+'/'+c.session+'.restore','--cache-path',r+'/cache','--potfile-path',r+'/'+(c.hashMode==='4000'?c.session:'recovered')+'.potfile','--logfile-disable','--status','--status-timer',String(c.statusTimer||'1')];
   if(c.statusJson)a.push('--status-json');
   if(c.vcPimStart)a.push('--veracrypt-pim-start',String(c.vcPimStart),'--veracrypt-pim-stop',String(c.vcPimStop));
   if(c.vcKeyfiles)a.push('--veracrypt-keyfiles',c.vcKeyfiles.split(/\r?\n/).map(s=>s.trim()).filter(Boolean).join(','));
   for(const [key,flag]of [['deviceTypes','-D'],['kernelThreads','-T'],['kernelAccel','-n'],['kernelLoops','-u'],['virtualMulti','-Y']])if(c[key])a.push(flag,String(c[key]));
   if(c.markovDisable)a.push('--markov-disable');
-  if(c.devices)a.push('-d',c.devices);if(c.runtime)a.push('--runtime',String(c.runtime));if(c.outfile)a.push('-o',c.outfile);if(c.hashMode==='4000'&&c.recipe)a.push('--hash-recipe',c.recipe);if(c.optimized)a.push('-O');for(const rule of (c.rules||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean))a.push('-r',rule);if(c.rulesConcat&&c.rules)a.push('--rules-concat');if(c.slowCandidates)a.push('-S');
+  if(c.devices)a.push('-d',c.devices);if(c.runtime)a.push('--runtime',String(c.runtime));if(c.outfile)a.push('-o',c.outfile);a.push(...formatArgs(c));if(c.optimized)a.push('-O');for(const rule of (c.rules||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean))a.push('-r',rule);if(c.rulesConcat&&c.rules)a.push('--rules-concat');if(c.slowCandidates)a.push('-S');
   if(['3','6','7','12'].includes(m))for(const [key,value]of Object.entries(charsetConfig(c)))if(value)a.push('-'+key,value);if(['3','6','7'].includes(m)&&c.increment)a.push('--increment','--increment-min',String(c.incrementMin));
   a.push(c.target);if(['0','1','6'].includes(m)||(m==='9'&&c.wordlist))a.push(c.wordlist);if(m==='1')a.push(c.wordlist2);if(['3','6'].includes(m))a.push(c.mask);if(m==='7')a.push(c.mask,c.wordlist);if(m==='12'){a.push(c.mask,c.wordlist);if(c.wordlist2)a.push(c.wordlist2);}if(m==='4'){if(c.pcfg)a.push(c.pcfg);else if(c.pcfgHints)a.push('hints');for(const [key,option]of [['pcfgHints','hintfile'],['pcfgMask','mask'],['pcfgMin','pwmin'],['pcfgMax','pwmax']])if(c[key])a.push(option+'='+c[key]);if(c.pcfgNoOmen)a.push('omen=0');}return a;
  }
@@ -99,6 +104,17 @@ window.HC = (() => {
   const literal=s=>s.replaceAll('?','??');return Array.from({length:max-min+1},(_,i)=>({mask:literal(prefix)+'?1'.repeat(min+i)+literal(suffix),customCharset:charset,increment:false,length:min+i}));
  }
  const integer=v=>typeof v==='string'&&/^\d+$/.test(v)?v:typeof v==='number'&&Number.isSafeInteger(v)&&v>=0?String(v):null;
+ function parseDuration(value){
+  if(!value)return null;
+  const units={day:86400,hour:3600,hr:3600,min:60,minute:60,sec:1,second:1};
+  let seconds=0,matched=false;
+  const rest=value.replace(/(\d+)\s*(day|hour|hr|minute|min|second|sec)s?\b/gi,(_,n,unit)=>{
+   matched=true;
+   seconds+=Number(n)*units[unit.toLowerCase()];
+   return '';
+  });
+  return matched&&!rest.replace(/[,\s]/g,'')?seconds:null;
+ }
  function readStatus(line,previous={}){
   // Quote integer tokens before JSON.parse: Hashcat's uint64 counters exceed JS's safe range.
   if(line.trim().startsWith('{')){try{const x=JSON.parse(line.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,t=>/^\d+$/.test(t)?'"'+t+'"':t));if(!Array.isArray(x.progress))return null;
@@ -113,7 +129,13 @@ window.HC = (() => {
   else if(key==='Guess.Base'||key==='Guess.Mask')s.base=value;
   else if(key==='Guess.Mod')s.mod=value;
   else if(key.startsWith('Guess.Queue'))s[key==='Guess.Queue.Mod'?'modQueue':'queue']=value;
-  else if(key==='Time.Estimated')s.etaText=value;
+  else if(key==='Time.Estimated'){
+   s.etaText=value;
+   const clock=value.match(/\(([^;)]+)/);
+   s.estimateSeconds=clock?parseDuration(clock[1]):null;
+   s.limitSeconds=/Runtime limit exceeded/i.test(value)?0:parseDuration(value.match(/Runtime limited:\s*([^)]*)/i)?.[1]);
+   s.clockAt=Date.now();
+  }
   else if(key==='Status')s.engineState=value;
   else if(key.startsWith('Restore.Sub'))s.sub=value;
   else if(key.startsWith('Candidates.#')){const id=Number(key.split('#')[1]);s.windows=s.windows.filter(w=>w.id!==id);s.windows.push({id,value});}
@@ -124,5 +146,5 @@ window.HC = (() => {
  const percent=s=>s?.done!=null&&s?.total!=null&&BigInt(s.total)>0n?Number(BigInt(s.done)*10000n/BigInt(s.total))/100:null;
  const count=v=>integer(v)!==null?BigInt(v).toLocaleString(): '—';
  function recovered(hex,spec){let value=String(hex||''),pim=null;if(spec?.pim_start){const match=value.match(/(?:20){3}2850494d3d((?:3[0-9])+)29$/i);if(match){const n=Number(decodeHex(match[1]));if(n>=spec.pim_start&&n<=spec.pim_stop){pim=n;value=value.slice(0,-match[0].length);}}if(pim===null&&spec.pim_start===spec.pim_stop)pim=spec.pim_start;}return {hex:value,value:decodeHex(value),pim};}
- return {names,fileName,validate,argv,powershell,posix,command,strategyKey,speedKey,workload,duration,decodeHex,recovered,size,restorePath,resumeArgs,probeArgs,rebase,relocate,charsetConfig,patterns,readStatus,percent,count};
+ return {names,fileName,validate,formatArgs,argv,powershell,posix,command,strategyKey,speedKey,workload,duration,decodeHex,recovered,size,restorePath,resumeArgs,probeArgs,rebase,relocate,charsetConfig,patterns,readStatus,percent,count};
 })();

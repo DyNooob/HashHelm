@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -344,6 +345,458 @@ fn save_stream(
     Ok(())
 }
 
+const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_FILES: usize = 50_000;
+const SEVEN_Z_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+
+/// Path of the running executable relative to the installation base.
+pub fn executable_relative() -> &'static str {
+    if cfg!(windows) {
+        "HashHelm.exe"
+    } else if cfg!(target_os = "macos") {
+        "HashHelm.app/Contents/MacOS/HashHelm"
+    } else {
+        "HashHelm"
+    }
+}
+
+/// Directory that contains the installed program tree (parent of `HashHelm.app` on macOS).
+pub fn install_root(root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        for ancestor in root.ancestors() {
+            if ancestor.extension().is_some_and(|e| e == "app") {
+                if let Some(parent) = ancestor.parent() {
+                    return parent.to_owned();
+                }
+            }
+        }
+    }
+    root.to_owned()
+}
+
+/// Only relative paths without drive letters, root prefixes or parent segments are accepted.
+fn safe_relative(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+            return None;
+        }
+        relative.push(part);
+    }
+    if relative.as_os_str().is_empty() {
+        None
+    } else {
+        Some(relative)
+    }
+}
+
+struct Extractor<'a> {
+    destination: &'a Path,
+    cancel: &'a AtomicBool,
+    total: u64,
+    files: usize,
+    progress: &'a mut dyn FnMut(u64, usize),
+    last: Instant,
+}
+
+impl Extractor<'_> {
+    fn entry(
+        &mut self,
+        name: &str,
+        directory: bool,
+        mode: Option<u32>,
+        reader: &mut dyn Read,
+    ) -> Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let relative = safe_relative(name).ok_or("package")?;
+        let target = self.destination.join(&relative);
+        if directory {
+            fs::create_dir_all(&target).map_err(|_| "io")?;
+            return Ok(());
+        }
+        self.files = self.files.checked_add(1).ok_or("package")?;
+        if self.files > MAX_FILES {
+            return Err("package".into());
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|_| "io")?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|_| "package")?;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = reader.read(&mut buffer).map_err(|_| "package")?;
+            if count == 0 {
+                break;
+            }
+            self.total = self.total.checked_add(count as u64).ok_or("package")?;
+            if self.total > MAX_UNPACKED {
+                return Err("package".into());
+            }
+            file.write_all(&buffer[..count]).map_err(|_| "io")?;
+            if self.last.elapsed() >= Duration::from_millis(120) {
+                (self.progress)(self.total, self.files);
+                self.last = Instant::now();
+            }
+        }
+        file.sync_all().map_err(|_| "io")?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+}
+
+fn extract_archive(
+    archive: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64, usize),
+) -> Result<()> {
+    let mut file = fs::File::open(archive).map_err(|_| "io")?;
+    let mut magic = [0u8; 6];
+    file.read_exact(&mut magic).map_err(|_| "package")?;
+    drop(file);
+    let mut extractor = Extractor {
+        destination,
+        cancel,
+        total: 0,
+        files: 0,
+        progress: &mut progress,
+        last: Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap(),
+    };
+    if magic == SEVEN_Z_MAGIC {
+        let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+            fs::File::open(archive).map_err(|_| "io")?,
+            sevenz_rust2::Password::empty(),
+            128 * 1024,
+        )
+        .map_err(|_| "package")?;
+        let mut failure: Option<String> = None;
+        let iteration = reader.for_each_entries(|entry, stream| {
+            let directory = entry.is_directory() || entry.name().ends_with(['/', '\\']);
+            match extractor.entry(entry.name(), directory, None, stream) {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(sevenz_rust2::Error::Other("extract aborted".into()))
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        iteration.map_err(|_| "package")?;
+        return Ok(());
+    }
+    if magic.starts_with(b"PK") {
+        let mut archive =
+            zip::ZipArchive::new(fs::File::open(archive).map_err(|_| "io")?).map_err(|_| "package")?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|_| "package")?;
+            if entry.is_symlink() {
+                return Err("package".into());
+            }
+            let directory = entry.is_dir() || entry.name().ends_with(['/', '\\']);
+            let name = entry.name().to_owned();
+            let mode = entry.unix_mode();
+            extractor.entry(&name, directory, mode, &mut entry)?;
+        }
+        return Ok(());
+    }
+    Err("unsupported".into())
+}
+
+fn find_package_root(staging: &Path) -> Option<PathBuf> {
+    let binary = executable_relative();
+    let mut candidates = Vec::new();
+    let mut consider = |directory: &Path| {
+        if directory.join(binary).is_file() && !candidates.iter().any(|c| c == directory) {
+            candidates.push(directory.to_owned());
+        }
+    };
+    consider(staging);
+    if let Ok(entries) = fs::read_dir(staging) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            consider(&path);
+            if let Ok(inner) = fs::read_dir(&path) {
+                for child in inner.flatten() {
+                    let child = child.path();
+                    if child.is_dir() {
+                        consider(&child);
+                    }
+                }
+            }
+        }
+    }
+    if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    }
+}
+
+fn package_info_matches(info: &Value, release: &Release) -> bool {
+    info["version"].as_str() == Some(release.version.as_str())
+        && info["build"].as_u64() == Some(release.build as u64)
+        && info["platform"].as_str() == Some(std::env::consts::OS)
+}
+
+fn verify_package(package_root: &Path, release: &Release, cancel: &AtomicBool) -> Result<()> {
+    let binary = package_root.join(executable_relative());
+    if !binary.is_file() {
+        return Err("package".into());
+    }
+    let mut command = Command::new(&binary);
+    command
+        .arg("--hashhelm-platform-info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.spawn().map_err(|_| "package")?;
+    let stdout = child.stdout.take();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cancelled".into());
+        }
+        match child.try_wait().map_err(|_| "package")? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("package".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    if !status.success() {
+        return Err("package".into());
+    }
+    let mut bytes = Vec::new();
+    if let Some(mut output) = stdout {
+        output.read_to_end(&mut bytes).map_err(|_| "package")?;
+    }
+    let info: Value = serde_json::from_slice(&bytes).map_err(|_| "package")?;
+    if package_info_matches(&info, release) {
+        Ok(())
+    } else {
+        Err("version".into())
+    }
+}
+
+fn collect_files(
+    directory: &Path,
+    prefix: &Path,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(directory)
+        .map_err(|_| "io")?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| "io")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if prefix.as_os_str().is_empty()
+            && (name_text == "workspace" || name_text.ends_with(".WebView2"))
+        {
+            continue;
+        }
+        let relative = prefix.join(&name);
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|_| "io")?;
+        if kind.is_dir() {
+            collect_files(&path, &relative, files)?;
+        } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+            if files.len() >= MAX_FILES {
+                return Err("package".into());
+            }
+            files.push((relative, path));
+        } else {
+            return Err("package".into());
+        }
+    }
+    Ok(())
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    let Ok(left_meta) = fs::metadata(left) else {
+        return false;
+    };
+    let Ok(right_meta) = fs::metadata(right) else {
+        return false;
+    };
+    if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let (Ok(mut a), Ok(mut b)) = (fs::File::open(left), fs::File::open(right)) else {
+        return false;
+    };
+    let mut left_buffer = [0u8; 64 * 1024];
+    let mut right_buffer = [0u8; 64 * 1024];
+    loop {
+        let Ok(n) = a.read(&mut left_buffer) else {
+            return false;
+        };
+        if n == 0 {
+            return true;
+        }
+        if b.read_exact(&mut right_buffer[..n]).is_err() || left_buffer[..n] != right_buffer[..n] {
+            return false;
+        }
+    }
+}
+
+fn move_into_backup(target: &Path, backup: &Path) -> bool {
+    if let Some(parent) = backup.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    fs::rename(target, backup).is_ok()
+}
+
+/// Replace only files contained in the package; everything else (runtime, workspace, user files)
+/// stays untouched. Existing files are moved to a same-volume backup first so failures roll back.
+fn install_files(
+    package_root: &Path,
+    install: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<usize> {
+    if !install.is_dir() {
+        return Err("io".into());
+    }
+    let probe = install.join(format!(".hashhelm-update-probe-{}", std::process::id()));
+    fs::write(&probe, b"probe").map_err(|_| "locked")?;
+    let _ = fs::remove_file(&probe);
+    let binary_rel = PathBuf::from(executable_relative());
+    let mut sources = Vec::new();
+    collect_files(package_root, Path::new(""), &mut sources)?;
+    if !sources.iter().any(|(rel, _)| rel == &binary_rel) {
+        return Err("package".into());
+    }
+    // Skip files that already match the installed copy; always replace the executable.
+    let pending: Vec<(PathBuf, PathBuf)> = sources
+        .into_iter()
+        .filter(|(rel, source)| rel == &binary_rel || !same_file(source, &install.join(rel)))
+        .collect();
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let temp_root = install.join(".hashhelm-update-tmp");
+    let backup_root = install.join(".hashhelm-update-old");
+    let _ = fs::remove_dir_all(&temp_root);
+    let _ = fs::remove_dir_all(&backup_root);
+    fs::create_dir_all(&temp_root).map_err(|_| "locked")?;
+    for (index, (rel, source)) in pending.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&temp_root);
+            return Err("cancelled".into());
+        }
+        let target = temp_root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|_| "io")?;
+        }
+        fs::copy(source, &target).map_err(|_| "io")?;
+        progress(index + 1, pending.len());
+    }
+    let mut applied: Vec<PathBuf> = Vec::new();
+    let mut backed_up: Vec<PathBuf> = Vec::new();
+    let mut failure: Option<&'static str> = None;
+    // Executable last: if anything else fails, the running program is still intact.
+    let ordered = pending
+        .iter()
+        .filter(|(rel, _)| rel != &binary_rel)
+        .chain(pending.iter().filter(|(rel, _)| rel == &binary_rel));
+    for (rel, _) in ordered {
+        let target = install.join(rel);
+        if let Some(parent) = target.parent()
+            && let Err(_) = fs::create_dir_all(parent)
+        {
+            failure = Some("io");
+            break;
+        }
+        if target.exists() {
+            if target.is_dir() {
+                failure = Some("io");
+                break;
+            }
+            let backup = backup_root.join(rel);
+            if !move_into_backup(&target, &backup) {
+                failure = Some("locked");
+                break;
+            }
+            backed_up.push(rel.clone());
+        }
+        if fs::rename(temp_root.join(rel), &target).is_err() {
+            failure = Some("io");
+            break;
+        }
+        applied.push(rel.clone());
+    }
+    if let Some(code) = failure {
+        for rel in applied.iter().rev() {
+            let target = install.join(rel);
+            let _ = fs::remove_file(&target);
+            let backup = backup_root.join(rel);
+            if backup.exists() {
+                let _ = fs::rename(&backup, &target);
+            }
+        }
+        for rel in backed_up.iter().rev() {
+            if applied.contains(rel) {
+                continue;
+            }
+            let backup = backup_root.join(rel);
+            if backup.exists() {
+                let _ = fs::rename(&backup, install.join(rel));
+            }
+        }
+        let _ = fs::remove_dir_all(&temp_root);
+        let _ = fs::remove_dir_all(&backup_root);
+        return Err(code.into());
+    }
+    let _ = fs::remove_dir_all(&temp_root);
+    // The previous executable may still be mapped by this process on Windows; next start cleans up.
+    let _ = fs::remove_dir_all(&backup_root);
+    Ok(applied.len())
+}
+
 #[derive(Default)]
 struct State {
     selection: Option<(Options, Report)>,
@@ -503,6 +956,126 @@ impl Controller {
                 Ok(()) => json!({"type":"update_downloaded","id":id,"path":destination}),
                 Err(code) => json!({"type":"update_error","id":id,"code":code}),
             });
+        });
+    }
+    /// One-click update: download into the data directory, verify, extract, replace program files
+    /// and signal the caller to restart. Workspace and runtime directories not present in the
+    /// package are preserved.
+    pub fn install(&self, root: PathBuf, id: u64, emit: impl Fn(Value) + Send + 'static) {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            emit(json!({"type":"update_error","id":id,"code":"busy"}));
+            return;
+        }
+        let selected = self.state.lock().unwrap().selection.clone();
+        self.cancel.store(false, Ordering::SeqCst);
+        self.downloading.store(true, Ordering::SeqCst);
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<u32> {
+                let (options, old) = selected.ok_or("not_available")?;
+                if !old.update_available {
+                    return Err("not_available".into());
+                }
+                // Withdrawn or replaced metadata cannot authorize an install.
+                let fresh = check(&this.data, &options)?;
+                let release = fresh
+                    .latest
+                    .as_ref()
+                    .filter(|_| fresh.update_available)
+                    .ok_or("withdrawn")?;
+                let previous = old.latest.as_ref().ok_or("not_available")?;
+                if release.release_id != previous.release_id
+                    || release.version != previous.version
+                    || release.build != previous.build
+                    || release.artifact != previous.artifact
+                {
+                    return Err("withdrawn".into());
+                }
+                let updates = this.data.join("updates");
+                fs::create_dir_all(&updates).map_err(|_| "io")?;
+                if let Ok(entries) = fs::read_dir(&updates) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with("staging-") || name.starts_with("package-") {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                let _ = fs::remove_dir_all(&path);
+                            } else {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+                let package = updates.join(format!(
+                    "package-{}-{}.bin",
+                    release.release_id, release.build
+                ));
+                emit(json!({"type":"update_stage","id":id,"stage":"downloading"}));
+                emit(json!({"type":"update_progress","id":id,"received":0,"total":release.artifact.size_bytes}));
+                let mut response = agent(true)
+                    .get(&release.artifact.url)
+                    .header("Accept", "application/octet-stream")
+                    .call()
+                    .map_err(|_| "network")?;
+                if response.status().as_u16() != 200 {
+                    return Err(format!("http_{}", response.status().as_u16()));
+                }
+                if let Some(length) = response
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    && (length > MAX_PACKAGE
+                        || release.artifact.size_bytes.is_some_and(|n| n != length))
+                {
+                    return Err("size".into());
+                }
+                save_stream(
+                    response.body_mut().as_reader(),
+                    &release.artifact,
+                    &package,
+                    &this.cancel,
+                    |received| {
+                        emit(json!({"type":"update_progress","id":id,"received":received,"total":release.artifact.size_bytes}));
+                    },
+                )?;
+                if this.cancel.load(Ordering::SeqCst) {
+                    return Err("cancelled".into());
+                }
+                emit(json!({"type":"update_stage","id":id,"stage":"extracting"}));
+                let staging = updates.join(format!(
+                    "staging-{}-{}",
+                    release.release_id, release.build
+                ));
+                let _ = fs::remove_dir_all(&staging);
+                fs::create_dir_all(&staging).map_err(|_| "io")?;
+                extract_archive(&package, &staging, &this.cancel, |_, _| {})?;
+                emit(json!({"type":"update_stage","id":id,"stage":"verifying"}));
+                let package_root = find_package_root(&staging).ok_or("package")?;
+                verify_package(&package_root, release, &this.cancel)?;
+                emit(json!({"type":"update_stage","id":id,"stage":"installing"}));
+                let mut last_done = 0usize;
+                install_files(
+                    &package_root,
+                    &install_root(&root),
+                    &this.cancel,
+                    |done, total| {
+                        if done == total || done >= last_done + 8 {
+                            last_done = done;
+                            emit(json!({"type":"update_stage","id":id,"stage":"installing","done":done,"total":total}));
+                        }
+                    },
+                )?;
+                let _ = fs::remove_file(&package);
+                let _ = fs::remove_dir_all(&staging);
+                Ok(release.build)
+            })();
+            this.downloading.store(false, Ordering::SeqCst);
+            this.busy.store(false, Ordering::SeqCst);
+            match result {
+                Ok(build) => emit(json!({"type":"update_installed","id":id,"build":build})),
+                Err(code) => emit(json!({"type":"update_error","id":id,"code":code})),
+            }
         });
     }
 }
@@ -683,6 +1256,137 @@ mod tests {
         )
         .unwrap();
         assert!(cached(dir.path(), &options()).is_none());
+    }
+
+    #[test]
+    fn update_paths_cannot_escape_destination() {
+        assert_eq!(
+            safe_relative("HashHelm-1.0/HashHelm.exe").unwrap(),
+            PathBuf::from("HashHelm-1.0").join("HashHelm.exe")
+        );
+        assert_eq!(
+            safe_relative("HashHelm-1.0\\assets\\rules\\a.rule").unwrap(),
+            PathBuf::from("HashHelm-1.0")
+                .join("assets")
+                .join("rules")
+                .join("a.rule")
+        );
+        assert_eq!(
+            safe_relative("HashHelm-1.0/").unwrap(),
+            PathBuf::from("HashHelm-1.0")
+        );
+        for bad in [
+            "",
+            "/abs",
+            "\\abs",
+            "../x",
+            "a/../../b",
+            "a/./b",
+            "C:/x",
+            "a//b",
+            "a\0b",
+        ] {
+            assert!(safe_relative(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn archives_extract_and_reject_path_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let zip_path = dir.path().join("package.zip");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.add_directory("HashHelm-9.9.9/", options).unwrap();
+            zip.start_file("HashHelm-9.9.9/HashHelm.exe", options)
+                .unwrap();
+            zip.write_all(b"binary").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_out = dir.path().join("zip-out");
+        fs::create_dir(&zip_out).unwrap();
+        extract_archive(&zip_path, &zip_out, &cancel, |_, _| {}).unwrap();
+        assert_eq!(
+            fs::read(zip_out.join("HashHelm-9.9.9/HashHelm.exe")).unwrap(),
+            b"binary"
+        );
+        let seven_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/update/package.7z");
+        let seven_out = dir.path().join("seven-out");
+        fs::create_dir(&seven_out).unwrap();
+        extract_archive(&seven_path, &seven_out, &cancel, |_, _| {}).unwrap();
+        assert_eq!(
+            fs::read(seven_out.join("HashHelm-9.9.9/HashHelm.exe")).unwrap(),
+            b"seven"
+        );
+        let evil_zip = dir.path().join("evil.zip");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&evil_zip).unwrap());
+            zip.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"no").unwrap();
+            zip.finish().unwrap();
+        }
+        let evil_out = dir.path().join("evil-out");
+        fs::create_dir(&evil_out).unwrap();
+        assert_eq!(
+            extract_archive(&evil_zip, &evil_out, &cancel, |_, _| {}).unwrap_err(),
+            "package"
+        );
+        assert!(!dir.path().join("escape.txt").exists());
+        let unknown = dir.path().join("unknown.bin");
+        fs::write(&unknown, b"not an archive").unwrap();
+        assert_eq!(
+            extract_archive(&unknown, &evil_out, &cancel, |_, _| {}).unwrap_err(),
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn install_replaces_package_files_and_keeps_runtime_and_workspace() {
+        fn write(path: &Path, content: &[u8]) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("app");
+        let staging = dir.path().join("staging");
+        let package = staging.join("HashHelm-9.9.9");
+        let binary = executable_relative();
+        write(&install.join(binary), b"old-binary");
+        write(&install.join("assets/rule.txt"), b"old-rule");
+        write(&install.join("assets/keep.txt"), b"only-old");
+        write(&install.join("hashcat/hashcat.exe"), b"same-engine");
+        write(&install.join("runtime/webview2/msedge.dll"), b"runtime");
+        write(&install.join("workspace/settings.json"), b"{\"user\":true}");
+        write(&package.join(binary), b"new-binary");
+        write(&package.join("assets/rule.txt"), b"new-rule");
+        write(&package.join("hashcat/hashcat.exe"), b"same-engine");
+        write(&package.join("workspace/ignored.txt"), b"package workspace");
+        assert_eq!(find_package_root(&staging).unwrap(), package);
+        let cancel = AtomicBool::new(false);
+        let replaced = install_files(&package, &install, &cancel, |_, _| {}).unwrap();
+        assert_eq!(replaced, 2, "binary and changed rule only");
+        assert_eq!(fs::read(install.join(binary)).unwrap(), b"new-binary");
+        assert_eq!(fs::read(install.join("assets/rule.txt")).unwrap(), b"new-rule");
+        assert_eq!(
+            fs::read(install.join("assets/keep.txt")).unwrap(),
+            b"only-old"
+        );
+        assert_eq!(
+            fs::read(install.join("runtime/webview2/msedge.dll")).unwrap(),
+            b"runtime"
+        );
+        assert_eq!(
+            fs::read(install.join("workspace/settings.json")).unwrap(),
+            b"{\"user\":true}"
+        );
+        assert!(!install.join("workspace/ignored.txt").exists());
+        assert!(!install.join(".hashhelm-update-tmp").exists());
+        assert!(!install.join(".hashhelm-update-old").exists());
     }
 
     #[test]

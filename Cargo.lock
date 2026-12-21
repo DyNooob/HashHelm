@@ -582,6 +582,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1199,15 +1208,17 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hashhelm"
-version = "0.11.0"
+version = "0.13.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
  "blake2",
  "camellia",
+ "cbc 0.1.2",
  "cfb 0.16.0",
  "cipher 0.4.4",
  "crc32fast",
+ "des",
  "hmac 0.12.1",
  "kuznyechik",
  "libc",
@@ -1215,6 +1226,7 @@ dependencies = [
  "msoffice-crypto",
  "pbkdf2",
  "pinyin",
+ "plist",
  "rfd",
  "ripemd",
  "roxmltree",
@@ -1223,6 +1235,7 @@ dependencies = [
  "serde_json",
  "serpent",
  "sevenz-rust2",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "streebog",
  "tao",
@@ -1713,7 +1726,7 @@ dependencies = [
  "ecb 0.2.1",
  "hmac 0.13.0",
  "md-5 0.11.0",
- "quick-xml",
+ "quick-xml 0.41.0",
  "rand 0.10.3",
  "rc4",
  "secure-gate",
@@ -2161,6 +2174,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plist"
+version = "1.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "327a4cb2ad49dc48adfdc9da89e22c64d488b508c67a044d71ba729e4521a285"
+dependencies = [
+ "base64 0.23.1",
+ "indexmap",
+ "quick-xml 0.42.0",
+ "time",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2257,6 +2282,15 @@ name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
 ]

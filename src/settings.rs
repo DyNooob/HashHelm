@@ -68,6 +68,8 @@ impl Writer {
                 if let Some(value) = snapshot {
                     result = write_json(&data.join("settings.json"), &value);
                     if let Err(message) = &result {
+                        // Retry this snapshot on the next flush unless a newer save is pending.
+                        latest.lock().unwrap().get_or_insert(value);
                         on_error(message.clone());
                     }
                 }
@@ -140,6 +142,29 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp"))
         );
+    }
+
+    #[test]
+    fn flush_retries_after_storage_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        fs::create_dir(&target).unwrap();
+        let writer = Writer::new(dir.path().to_owned(), |_| {});
+        writer.save(json!({"revision": 1})).unwrap();
+        assert!(writer.flush().is_err());
+        fs::remove_dir(&target).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(load(dir.path()).unwrap()["revision"], 1);
+
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        writer.save(json!({"revision": 2})).unwrap();
+        assert!(writer.flush().is_err());
+        writer.save(json!({"revision": 3})).unwrap();
+        assert!(writer.flush().is_err());
+        fs::remove_dir(&target).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(load(dir.path()).unwrap()["revision"], 3);
     }
 
     #[test]

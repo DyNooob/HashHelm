@@ -54,6 +54,41 @@ pub fn open_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Wait for a previous HashHelm process to exit before the restarted build starts.
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if !handle.is_null() {
+            unsafe {
+                let _ = WaitForSingleObject(handle, timeout.as_millis() as u32);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            let result = unsafe { libc::kill(pid as i32, 0) };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EPERM) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
 pub fn open_project_link(key: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let url = project_url(key).ok_or("Unknown project link")?;

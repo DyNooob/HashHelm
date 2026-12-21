@@ -4,7 +4,7 @@ const w=new Window({url:'https://hashhelm.test'}),messages=[];
 w.ipc={postMessage:s=>messages.push(JSON.parse(s))};w.HTMLElement.prototype.scrollIntoView=function(){};w.scrollTo=()=>{};w.confirm=()=>true;w.TextDecoder=TextDecoder;
 const html=fs.readFileSync('ui/index.html','utf8').replace('<!-- LICENSE -->',fs.readFileSync('LICENSE','utf8').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'));
 w.document.write(html.replace(/<script>[\s\S]*?<\/script>/,'').replace('/* STYLES */',fs.readFileSync('ui/style.css','utf8')));
-for(const file of ['core','i18n','workbench','updates','tools','app'])w.eval(fs.readFileSync('ui/'+file+'.js','utf8'));
+for(const file of ['core','i18n','workbench','updates','tools','hashes','app'])w.eval(fs.readFileSync('ui/'+file+'.js','utf8'));
 const $=id=>w.document.getElementById(id),click=id=>$(id).click(),last=op=>messages.filter(m=>m.op===op).at(-1);
 const dicts=[['chinese10k','zh.txt',10000],['common10k','common.txt',10001],['chinese100k','large.txt',100000],['hanzi','hanzi.txt',7776],['pinyin','pinyin.txt',7744]].map(([id,f,count])=>({id,label:id,count,path:'D:/app/assets/wordlists/'+f}));
 const jobs=[];
@@ -24,6 +24,34 @@ assert.equal($('attackPlan').children.length,4);assert.ok($('workloadRows').text
 const before=$('preview').textContent;click('wizardNext');const first=job(last('queue_submit').spec);
 assert.ok(before.includes(w.HC.powershell(first.spec.engine,first.spec.stages[0].args)));assert.equal(messages.filter(m=>m.op==='run').length,0);assert.equal(first.spec.stages.length,4);
 first.state='running';first.stages[0].state='running';publish();event(first,0,{type:'stage_start'});event(first,0,{type:'started',logPath:'D:/app/workspace/runs/1.log'});
+event(first,0,{type:'lines',lines:[
+ 'Session..........: sample',
+ 'Status...........: Running',
+ 'Time.Estimated...: Fri Dec 18 08:16:41 2026 (1 min, 25 secs; Runtime limited: 59 secs)',
+ 'Speed.#01........: 116 H/s',
+ 'Progress.........: 0/9862 (0.00%)'
+]});
+assert.equal($('limitClock').textContent,'00:59');
+assert.equal($('etaClock').textContent,'01:25');
+assert.equal($('runStatus').textContent,'等待首批检查完成');
+assert.equal($('percent').textContent,'0.00%');
+event(first,0,{type:'lines',lines:['Restore.Sub......: #01:0/32768']});
+assert.equal($('runStatus').textContent,'正在计算首批候选');
+assert.equal($('percent').textContent,'0.00%');
+assert.equal($('checkedCount').textContent,'0');
+event(first,0,{type:'lines',lines:[
+ 'Session..........: sample',
+ 'Status...........: Aborted (Runtime)',
+ 'Time.Estimated...: Fri Dec 18 08:17:39 2026 (1 min, 24 secs; Runtime limit exceeded)',
+ 'Progress.........: 0/9862 (0.00%)'
+]});
+assert.equal($('limitClock').textContent,'00:00');
+assert.equal($('etaClock').textContent,'—');
+assert.ok($('progressContext').textContent.includes('完成 0 次检查'));
+$('runStages').children[2].click();
+assert.equal($('limitClock').textContent,'—');
+click('followStage');
+assert.equal($('limitClock').textContent,'00:00');
 event(first,0,{type:'lines',lines:['Session..........: first','Speed.#01........: 1.20 MH/s','Progress.........: 5/10 (50.00%)','Candidates.#01...: Jenny -> Jenny!','Hardware.Mon.#01.: Temp: 64c Util: 92%']});
 assert.equal($('percent').textContent,'50.00%');assert.equal($('speed').textContent,'1.20 MH/s');assert.ok($('candidateWindows').textContent.includes('Jenny -> Jenny!'));
 click('homeRecover');assert.equal(last('pick').field,'target');assert.equal($('prepareFile').disabled,false);w.document.querySelector('[data-page=queue]').click();assert.ok($('queueList').textContent.includes(first.spec.name));
@@ -55,6 +83,21 @@ w.document.querySelector('[data-page=help]').click();for(let i=1;i<=25;i++)event
 mixed.state='stopped';mixed.stages[0].state='stopped';publish();const saved=last('save').config.groups.find(g=>g.queueId===mixed.spec.id);assert.equal(saved.stages[0].telemetry.done,'25');assert.ok(saved.stages[0].snapshots.length<=20);$('runStages').children[1].click();assert.equal($('checkedCount').textContent,'—');$('runStages').children[0].click();assert.equal($('checkedCount').textContent,'25');click('exportProgress');assert.equal(last('export').kind,'progress');
 $('composerTarget').value='D:/case/hash file.txt';$('composerMode').value='0';$('composerAttack').value='6';$('composerDictionary').value='D:/words.txt';$('composerMask').value='?d?d';click('composeArgs');assert.deepEqual(JSON.parse($('rawArgs').value).slice(-3),['D:/case/hash file.txt','D:/words.txt','?d?d']);
 $('rawArgs').value='["--help","$(whoami)"]';click('rawRun');assert.deepEqual(last('run').args,['--help','$(whoami)']);w.receive({type:'finished',code:0,stopped:false});
+assert.equal($('outcomeTitle').textContent,'命令已结束');
+click('rawRun');w.receive({type:'lines',lines:[
+ 'Session..........: raw',
+ 'Status...........: Running',
+ 'Progress.........: 0/9862 (0.00%)',
+ 'Restore.Sub......: #01:0/32768'
+]});
+assert.equal($('runStatus').textContent,'正在计算首批候选');
+w.receive({type:'finished',code:4,stopped:false});
+assert.equal($('runStatus').textContent,'时间上限已到');
+assert.equal($('limitClock').textContent,'00:00');
+assert.ok($('progressContext').textContent.includes('完成 0 次检查'));
+const timedOut = last('save').config.groups[0];
+assert.equal(timedOut.state,'limited');
+assert.equal(timedOut.stages[0].state,'limited');
 console.log('Strategies: duplicate append prevention, mixed plans, fixed suffixes, off-page progress, safe snapshots, stage inspection and literal command editor passed.');
 const imported={schema:1,name:'Imported template',stages:[{label:'Imported stage',config:JSON.parse('{"attack":3,"runtime":60,"mask":"?d?d","engine":"untrusted.exe","target":"other.hash","outfile":"overwrite.txt","__proto__":{"polluted":true}}')}]};
 w.receive({type:'template_file',template:imported});const clean=last('save').config.features.templates.at(-1).stages[0].config;assert.equal(clean.attack,'3');assert.equal(clean.runtime,'60');assert.equal(clean.engine,undefined);assert.equal(clean.target,undefined);assert.equal(clean.outfile,undefined);assert.equal(Object.prototype.polluted,undefined);assert.equal($('queueList').querySelector('img'),null);
